@@ -148,6 +148,9 @@ String g_blynkAuthToken = BLYNK_AUTH_TOKEN;
 String g_blynkTemplateId = BLYNK_TEMPLATE_ID;
 bool g_blynkEnabled = true;
 volatile bool g_blynkNeedReconnect = false;
+volatile bool g_blynkForceSync = false;
+static char s_blynkTokenBuf[64] = {0};
+static uint32_t g_blynkPendingHoldSyncUntil[4] = {0, 0, 0, 0};
 
 // Klien ESP-NOW Management
 ClientNodeInfo clientList[ESPNOW_MAX_CLIENTS];
@@ -159,6 +162,7 @@ uint32_t pairingStartTime = 0;
 volatile uint8_t g_subPduLt2RelayState = 0;
 volatile bool g_blynkSyncSubPdu = false;
 static uint32_t blynkPressStart[4] = {0, 0, 0, 0};
+static bool blynkHoldTriggered[4] = {false, false, false, false};
 static uint32_t blynkMasterPressStart = 0;
 
 // Wi-Fi Runtime Credentials (Live Soft-Reconnect tanpa restart)
@@ -1328,9 +1332,11 @@ void TaskNetworkCore0(void *pvParameters) {
     pBlynk.end();
 
     if (g_blynkEnabled && g_blynkAuthToken.length() > 0) {
-        Blynk.config(g_blynkAuthToken.c_str());
-        Serial.printf("[BLYNK] Inisialisasi: TemplateID=%s | Token=%s (Status: Aktif)\n", 
-                      g_blynkTemplateId.c_str(), g_blynkAuthToken.c_str());
+        strncpy(s_blynkTokenBuf, g_blynkAuthToken.c_str(), sizeof(s_blynkTokenBuf) - 1);
+        s_blynkTokenBuf[sizeof(s_blynkTokenBuf) - 1] = '\0';
+        Blynk.config(s_blynkTokenBuf);
+        Serial.printf("[BLYNK] Inisialisasi: TemplateID=%s | Status: Aktif\n", 
+                      g_blynkTemplateId.c_str());
     } else {
         Serial.println("[BLYNK] Dinonaktifkan di Flash NVS.");
     }
@@ -1371,10 +1377,12 @@ void TaskNetworkCore0(void *pvParameters) {
                     Blynk.disconnect();
                 }
                 if (g_blynkEnabled && g_blynkAuthToken.length() > 0) {
-                    Blynk.config(g_blynkAuthToken.c_str());
+                    strncpy(s_blynkTokenBuf, g_blynkAuthToken.c_str(), sizeof(s_blynkTokenBuf) - 1);
+                    s_blynkTokenBuf[sizeof(s_blynkTokenBuf) - 1] = '\0';
+                    Blynk.config(s_blynkTokenBuf);
                     lastBlynkConnectAttempt = 0; // Trigger sambung segera
-                    Serial.printf("[BLYNK LIVE] Konfigurasi diterapkan: Token=\"%s\", Enabled=%s\n", 
-                                  g_blynkAuthToken.c_str(), g_blynkEnabled ? "YES" : "NO");
+                    Serial.printf("[BLYNK LIVE] Konfigurasi diterapkan: Enabled=%s\n", 
+                                  g_blynkEnabled ? "YES" : "NO");
                 } else {
                     Serial.println("[BLYNK LIVE] Blynk dinonaktifkan.");
                 }
@@ -1431,40 +1439,83 @@ void TaskNetworkCore0(void *pvParameters) {
                 }
             }
 
-            // 2. Telemetry Sync ke Blynk Cloud
+            // Refresh timestamp setelah Blynk.run() agar callback BLYNK_WRITE tidak memicu underflow (now - ts)
+            now = millis();
+
+            // 2. Telemetry Sync ke Blynk Cloud (Smart Delta + Heartbeat Quota-Saver)
             crumbNet = 6; // Breadcrumb: Telemetry push ke Blynk Cloud
         static bool lastRelayStateBlynk[4] = {false, false, false, false};
         static SystemState lastSysStateBlynk = STATE_NORMAL;
-        static uint8_t lastClientCountBlynk = 255;
+        static float lastSentVolt = -999.0f;
+        static float lastSentAmp  = -999.0f;
+        static float lastSentWatt = -999.0f;
+        static float lastSentFreq = -999.0f;
+        static float lastSentPf   = -999.0f;
+        static float lastSentNrg  = -999.0f;
 
         if (xQueueReceive(telemetryQueue, &localData, 0) == pdPASS) {
-            if (now - lastCloudPush >= 1000 && g_blynkEnabled && Blynk.connected()) {
-                lastCloudPush = now;
+            if (g_blynkEnabled && Blynk.connected()) {
                 uint32_t blynkPushStart = micros();
-                Blynk.virtualWrite(VPIN_VOLT, localData.voltage);
-                Blynk.virtualWrite(VPIN_AMP, localData.current);
-                Blynk.virtualWrite(VPIN_WATT, localData.power);
-                Blynk.virtualWrite(VPIN_FREQ, localData.frequency);
-                Blynk.virtualWrite(VPIN_PF, localData.pf);
-                Blynk.virtualWrite(VPIN_ENERGY, localData.energy);
-
-                for (int i = 0; i < 4; i++) {
-                    if (localData.relayStates[i] != lastRelayStateBlynk[i]) {
-                        lastRelayStateBlynk[i] = localData.relayStates[i];
-                        Blynk.virtualWrite(VPIN_LED[i], localData.relayStates[i] ? 255 : 0);
-                        if (blynkPressStart[i] == 0) {
-                            Blynk.virtualWrite(VPIN_RELAY[i], localData.relayStates[i] ? 1 : 0);
-                        }
+                bool forceAll = g_blynkForceSync;
+                if (forceAll) {
+                    g_blynkForceSync = false;
+                    Blynk.virtualWrite(VPIN_MASTER, 0);
+                    Blynk.virtualWrite(VPIN_RESET_KWH, 0);
+                    for (int i = 0; i < 4; i++) {
+                        Blynk.virtualWrite(VPIN_RELAY[i], 0); // Push button selalu posisi idle (0)
                     }
                 }
-                if (localData.sysState != lastSysStateBlynk) {
+
+                // A. Sync Instan Status LED (V21..V25) saat berubah atau baru connect
+                for (int i = 0; i < 4; i++) {
+                    bool holdCooldown = (g_blynkPendingHoldSyncUntil[i] != 0 && (int32_t)(g_blynkPendingHoldSyncUntil[i] - now) > 0);
+                    if (forceAll || (!holdCooldown && localData.relayStates[i] != lastRelayStateBlynk[i])) {
+                        lastRelayStateBlynk[i] = localData.relayStates[i];
+                        g_blynkPendingHoldSyncUntil[i] = 0;
+                        Blynk.virtualWrite(VPIN_LED[i], localData.relayStates[i] ? 255 : 0);
+                    }
+                }
+                if (forceAll || localData.sysState != lastSysStateBlynk) {
                     lastSysStateBlynk = localData.sysState;
                     Blynk.virtualWrite(VPIN_ALARM_LED, (localData.sysState != STATE_NORMAL) ? 255 : 0);
                 }
-                if (registeredClientCount != lastClientCountBlynk) {
-                    lastClientCountBlynk = registeredClientCount;
-                    Blynk.virtualWrite(VPIN_CLIENT_COUNT, registeredClientCount);
+
+                // B. Sync Metrik PZEM V11..V16: Smart Delta (cooldown 15s) + Heartbeat (5 menit)
+                // Menghemat kuota dari 518.400 msg/hari menjadi <400 msg/hari (bebas HTTP 403 limit 30k/bulan)
+                bool significantChange = (fabsf(localData.voltage - lastSentVolt) >= 3.0f) ||
+                                         (fabsf(localData.current - lastSentAmp)  >= 0.15f) ||
+                                         (fabsf(localData.power   - lastSentWatt) >= 15.0f);
+                bool dueHeartbeat = (now - lastCloudPush >= BLYNK_HEARTBEAT_PUSH_MS);
+                bool dueDelta     = significantChange && (now - lastCloudPush >= BLYNK_DELTA_MIN_PUSH_MS);
+
+                if (forceAll || dueHeartbeat || dueDelta) {
+                    lastCloudPush = now;
+                    if (forceAll || dueHeartbeat || fabsf(localData.voltage - lastSentVolt) >= 0.5f) {
+                        Blynk.virtualWrite(VPIN_VOLT, localData.voltage);
+                        lastSentVolt = localData.voltage;
+                    }
+                    if (forceAll || dueHeartbeat || fabsf(localData.current - lastSentAmp) >= 0.03f) {
+                        Blynk.virtualWrite(VPIN_AMP, localData.current);
+                        lastSentAmp = localData.current;
+                    }
+                    if (forceAll || dueHeartbeat || fabsf(localData.power - lastSentWatt) >= 3.0f) {
+                        Blynk.virtualWrite(VPIN_WATT, localData.power);
+                        lastSentWatt = localData.power;
+                    }
+                    if (forceAll || dueHeartbeat || fabsf(localData.frequency - lastSentFreq) >= 0.2f) {
+                        Blynk.virtualWrite(VPIN_FREQ, localData.frequency);
+                        lastSentFreq = localData.frequency;
+                    }
+                    if (forceAll || dueHeartbeat || fabsf(localData.pf - lastSentPf) >= 0.03f) {
+                        Blynk.virtualWrite(VPIN_PF, localData.pf);
+                        lastSentPf = localData.pf;
+                    }
+                    if (forceAll || dueHeartbeat || fabsf(localData.energy - lastSentNrg) >= 0.02f) {
+                        Blynk.virtualWrite(VPIN_ENERGY, localData.energy);
+                        lastSentNrg = localData.energy;
+                    }
                 }
+
                 uint32_t blynkDuration = micros() - blynkPushStart;
                 if (blynkDuration > 1000) {
                     loopStartMicros0 += (blynkDuration - 1000); // Sisakan 1ms komputasi wajar
@@ -1478,16 +1529,46 @@ void TaskNetworkCore0(void *pvParameters) {
             Blynk.virtualWrite(VPIN_CLIENT_UP_RL1, g_subPduLt2RelayState);
         }
 
-        // 2c. Safety Auto-Clear jika tombol Blynk tertekan > 10s (mencegah ghost hold)
+        // 2c. Auto-Trigger Hold Blynk (Core 0, resolusi 20ms) + Safety Timeout 10s
+        uint32_t nowHold = millis();
+        uint32_t blynkHoldTargetMs = (g_btnHoldMs > BLYNK_HOLD_COMPENSATION_MS)
+                                         ? (g_btnHoldMs - BLYNK_HOLD_COMPENSATION_MS)
+                                         : g_btnHoldMs;
+        if (blynkHoldTargetMs < 800) blynkHoldTargetMs = 800;
+
         for (int i = 0; i < 4; i++) {
-            if (blynkPressStart[i] != 0 && (now - blynkPressStart[i] > 10000)) {
-                blynkPressStart[i] = 0;
+            if (blynkPressStart[i] != 0) {
+                int32_t heldMs = (int32_t)(nowHold - blynkPressStart[i]);
+                if (!blynkHoldTriggered[i] && heldMs >= (int32_t)blynkHoldTargetMs) {
+                    blynkHoldTriggered[i] = true;
+
+                    xSemaphoreTake(relayMutex, portMAX_DELAY);
+                    bool newState = !targetRelayStates[i];
+                    xSemaphoreGive(relayMutex);
+
+                    PduCommand cmd = {CMD_SET_RELAY, (uint8_t)i, newState};
+                    xQueueSend(pduCommandQueue, &cmd, 0);
+
+                    g_blynkPendingHoldSyncUntil[i] = nowHold + g_softStartDelayMs + 1500;
+                    if (g_blynkEnabled && Blynk.connected()) {
+                        Blynk.virtualWrite(VPIN_LED[i], newState ? 255 : 0);
+                    }
+                    Serial.printf("[BLYNK AUTO-HOLD] ✅ V%d tertahan %ld ms -> Relay Ch %d -> %s\n",
+                                  VPIN_RELAY[i], (long)heldMs, i + 1, newState ? "ON" : "OFF");
+                } else if (heldMs > 10000) {
+                    // Safety Auto-Clear jika paket lepas (val=0) hilang di jaringan
+                    blynkPressStart[i] = 0;
+                    blynkHoldTriggered[i] = false;
+                    if (g_blynkEnabled && Blynk.connected()) {
+                        Blynk.virtualWrite(VPIN_RELAY[i], 0);
+                    }
+                }
             }
         }
 
         // 3. Pairing Window Timeout (60 Detik)
         crumbNet = 7; // Breadcrumb: ESP-NOW Pairing & Node Health-Check
-        if (isPairingWindowActive && (now - pairingStartTime >= 60000)) {
+        if (isPairingWindowActive && ((int32_t)(nowHold - pairingStartTime) >= 60000)) {
             isPairingWindowActive = false;
             Serial.println("[PAIRING] Pairing window closed.");
             if (Blynk.connected()) Blynk.virtualWrite(VPIN_PAIRING_MODE, 0);
@@ -1539,41 +1620,35 @@ void TaskNetworkCore0(void *pvParameters) {
 
 static void handleBlynkRelayHold2s(uint8_t ch, int val, uint8_t vpin) {
     uint32_t now = millis();
-    if (val == 1) { // Jari mulai menekan tombol di HP
-        blynkPressStart[ch] = now;
-        DBG_PRINTF("[BLYNK HOLD] Button V%d Ch %d Ditekan... Tahan 2 Detik!\n", vpin, ch + 1);
-    } else { // Jari dilepas
+    if (now == 0) now = 1; // Hindari 0 sebagai sentinel idle
+
+    if (val == 1) { // Jari mulai menekan tombol Push di HP/Web
+        if (blynkPressStart[ch] == 0) {
+            blynkPressStart[ch] = now;
+            blynkHoldTriggered[ch] = false;
+            DBG_PRINTF("[BLYNK HOLD] Button V%d Ch %d Ditekan... Auto-trigger dalam ~1.7s!\n", vpin, ch + 1);
+        }
+    } else { // Jari dilepas (val == 0)
         if (blynkPressStart[ch] != 0) {
             uint32_t duration = now - blynkPressStart[ch];
-            if (duration >= g_btnHoldMs) {
-                // Berhasil ditahan >= g_btnHoldMs! Toggle relay
-                xSemaphoreTake(relayMutex, portMAX_DELAY);
-                bool newState = !targetRelayStates[ch];
-                xSemaphoreGive(relayMutex);
-
-                PduCommand cmd = {CMD_SET_RELAY, ch, newState};
-                xQueueSend(pduCommandQueue, &cmd, 0);
-
-                DBG_PRINTF("[BLYNK HOLD TRIGGER] ✅ V%d Sukses Ditahan %lu ms! Relay Ch %d -> %s\n", 
-                           vpin, duration, ch + 1, newState ? "ON" : "OFF");
-            } else {
-                DBG_PRINTF("[BLYNK CANCEL] V%d Dilepas Terlalu Cepat (%lu ms < %lu ms). Dibatalkan!\n", 
-                           vpin, duration, g_btnHoldMs);
+            if (!blynkHoldTriggered[ch]) {
+                DBG_PRINTF("[BLYNK CANCEL] V%d Dilepas Terlalu Cepat (%lu ms). Dibatalkan!\n", vpin, duration);
             }
             blynkPressStart[ch] = 0;
-            // Kembalikan status visual widget ke state aktual
-            xSemaphoreTake(relayMutex, portMAX_DELAY);
-            bool actual = targetRelayStates[ch];
-            xSemaphoreGive(relayMutex);
-            Blynk.virtualWrite(vpin, actual ? 1 : 0);
+            blynkHoldTriggered[ch] = false;
         }
     }
 }
 
-BLYNK_WRITE(V5) { handleBlynkRelayHold2s(0, param.asInt(), V5); }
-BLYNK_WRITE(V6) { handleBlynkRelayHold2s(1, param.asInt(), V6); }
-BLYNK_WRITE(V7) { handleBlynkRelayHold2s(2, param.asInt(), V7); }
-BLYNK_WRITE(V8) { handleBlynkRelayHold2s(3, param.asInt(), V8); }
+BLYNK_CONNECTED() {
+    g_blynkForceSync = true;
+    Serial.println("[BLYNK] Connected Callback -> Menjadwalkan Full Initial Sync V1..V4, V10..V16, V21..V25");
+}
+
+BLYNK_WRITE(V1) { handleBlynkRelayHold2s(0, param.asInt(), V1); }
+BLYNK_WRITE(V2) { handleBlynkRelayHold2s(1, param.asInt(), V2); }
+BLYNK_WRITE(V3) { handleBlynkRelayHold2s(2, param.asInt(), V3); }
+BLYNK_WRITE(V4) { handleBlynkRelayHold2s(3, param.asInt(), V4); }
 
 BLYNK_WRITE(VPIN_MASTER) {
     int val = param.asInt();
@@ -1594,6 +1669,7 @@ BLYNK_WRITE(VPIN_RESET_KWH) {
     if (param.asInt() == 1) {
         PduCommand cmd = {CMD_RESET_ENERGY, 0, false};
         xQueueSend(pduCommandQueue, &cmd, 0);
+        Blynk.virtualWrite(VPIN_RESET_KWH, 0);
     }
 }
 

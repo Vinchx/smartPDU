@@ -58,12 +58,20 @@ constexpr uint8_t PIN_PZEM_TX   = 18;
 // ========================================================
 // 2. BLYNK CLOUD CREDENTIALS & V-PINS (GATEWAY)
 // ========================================================
-#define BLYNK_TEMPLATE_ID   "TMPL6T9iOcOCc"
-#define BLYNK_TEMPLATE_NAME "Quickstart Template"
-#define BLYNK_AUTH_TOKEN    "NFe2LJ7yy81VhAiCqW27dPsJUGDhtPKw"
+// Kredensial Blynk TIDAK lagi disimpan di repo ini.
+// Disimpan di src/secrets.h (masuk .gitignore).
+// Salin src/secrets.example.h -> src/secrets.h lalu isi token sendiri.
+#if __has_include("secrets.h")
+  #include "secrets.h"
+#else
+  #warning "src/secrets.h tidak ditemukan -> Blynk dimatikan (placeholder)."
+  #define BLYNK_TEMPLATE_ID   "TMPL_PLACEHOLDER"
+  #define BLYNK_TEMPLATE_NAME "placeholder"
+  #define BLYNK_AUTH_TOKEN    ""
+#endif
 
-// Virtual Pins (Lantai Bawah) - Dipindah ke V5..V8 agar tidak bentrok dengan template Quickstart default (V1=Uptime, V2=RSSI)
-constexpr uint8_t VPIN_RELAY[4]      = {5, 6, 7, 8}; // Urut V5, V6, V7, V8
+// Virtual Pins (Lantai Bawah) - Disamakan dengan Datastream Blynk Cloud (V1..V4)
+constexpr uint8_t VPIN_RELAY[4]      = {1, 2, 3, 4}; // Urut V1, V2, V3, V4
 constexpr uint8_t VPIN_MASTER        = 10;
 constexpr uint8_t VPIN_VOLT          = 11;
 constexpr uint8_t VPIN_AMP           = 12;
@@ -74,6 +82,11 @@ constexpr uint8_t VPIN_ENERGY        = 16;
 constexpr uint8_t VPIN_RESET_KWH     = 20;
 constexpr uint8_t VPIN_LED[4]        = {21, 22, 23, 24};
 constexpr uint8_t VPIN_ALARM_LED     = 25;
+
+// Throttling Kuota Pesan Blynk Cloud (Mencegah HTTP 403 "Messages limit reached!" 30k/bulan)
+constexpr uint32_t BLYNK_HEARTBEAT_PUSH_MS    = 300000; // Push berkala tiap 5 menit saat beban stabil
+constexpr uint32_t BLYNK_DELTA_MIN_PUSH_MS    = 15000;  // Push cepat (min jeda 15s) jika V/A/W berubah signifikan
+constexpr uint32_t BLYNK_HOLD_COMPENSATION_MS = 300;    // Kompensasi latency cloud agar auto-trigger ~1.7s terasa pas 2s
 
 // Virtual Pins Khusus Manajemen Klien (Lt Atas & ESP-01)
 constexpr uint8_t VPIN_PAIRING_MODE  = 30; // Push Button: Buka pairing mode 60s
