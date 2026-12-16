@@ -3,3 +3,9 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# Build artifacts / firmware binaries (jangan di-commit)
+*.bin
+
+# Kredensial lokal (JANGAN PERNAH DI-COMMIT)
+src/secrets.h
